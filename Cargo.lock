@@ -1915,7 +1915,7 @@ dependencies = [
 
 [[package]]
 name = "xray-rust-cdn"
-version = "1.0.1"
+version = "1.1.2"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
