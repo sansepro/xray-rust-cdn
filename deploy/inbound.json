@@ -14,30 +14,19 @@
       "mode": "packet-up",
       "path": "/xhttp",
       "extra": {
-        "xmux": {
-          "cMaxReuseTimes": 0,
-          "maxConcurrency": "10",
-          "maxConnections": 0,
-          "hKeepAlivePeriod": 0,
-          "hMaxRequestTimes": 0,
-          "hMaxReusableSecs": "1800-3600"
-        },
-        "seqKey": "id",
-        "noSSEHeader": true,
-        "noGRPCHeader": true,
+        "seqKey": "p",
         "seqPlacement": "query",
-        "sessionIDKey": "ttd",
-        "uplinkDataKey": "data",
-        "sessionIDTable": "number",
-        "sessionIDLength": "10",
+        "sessionIDKey": "v",
+        "uplinkDataKey": "rand",
         "uplinkChunkSize": 4096,
         "uplinkHTTPMethod": "GET",
         "scMaxBufferedPosts": 128,
         "scMaxEachPostBytes": "32768",
         "sessionIDPlacement": "query",
-        "uplinkDataPlacement": "cookie",
-        "scMinPostsIntervalMs": "10",
-        "serverMaxHeaderBytes": 65536
+        "uplinkDataPlacement": "header",
+        "serverMaxHeaderBytes": 65536,
+        "noSSEHeader": true,
+        "noGRPCHeader": true
       }
     }
   }
