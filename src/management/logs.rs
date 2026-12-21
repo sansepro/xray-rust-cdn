@@ -1,4 +1,5 @@
 // Keep synchronous filesystem I/O off the network runtime.
+use crate::consts::management as limits;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::os::unix::fs::OpenOptionsExt;
@@ -54,7 +55,7 @@ impl Settings {
         if access.is_none() && error.is_none() {
             return Ok(());
         }
-        let (tx, rx) = sync_channel::<Event>(4096);
+        let (tx, rx) = sync_channel::<Event>(limits::LOG_QUEUE);
         let _ = LOGS.set(Logs {
             debug: self.loglevel == "debug",
             tx,
@@ -137,8 +138,8 @@ pub fn snapshot() -> serde_json::Value {
     })
 }
 // Keep the first occurrence of unrelated errors visible even during reset storms.
-static OTHER_BUCKETS: [std::sync::atomic::AtomicU64; 256] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 256];
+static OTHER_BUCKETS: [std::sync::atomic::AtomicU64; limits::LOG_ERROR_BUCKETS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; limits::LOG_ERROR_BUCKETS];
 pub fn error(msg: &anyhow::Error) {
     use std::io::ErrorKind::*;
     let kind = msg.downcast_ref::<std::io::Error>().map(|e| e.kind());
@@ -163,13 +164,17 @@ pub fn error(msg: &anyhow::Error) {
             } else {
                 msg.root_cause().to_string().hash(&mut h);
             }
-            OTHER_BUCKETS[(h.finish() % 256) as usize].fetch_add(1, Relaxed) + 1
+            OTHER_BUCKETS[(h.finish() % OTHER_BUCKETS.len() as u64) as usize].fetch_add(1, Relaxed)
+                + 1
         } else {
             n
         };
         if !l.debug
             && ((network && repeats > 1 && !repeats.is_power_of_two())
-                || (!network && repeats > 32 && !repeats.is_power_of_two() && repeats % 1000 != 0))
+                || (!network
+                    && repeats > 32
+                    && !repeats.is_power_of_two()
+                    && repeats % limits::LOG_REPEAT_INTERVAL != 0))
         {
             return;
         }

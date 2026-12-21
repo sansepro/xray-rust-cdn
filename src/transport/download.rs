@@ -1,4 +1,5 @@
 // Allocate only for pending bytes, with backpressure before copying the next frame.
+use crate::consts::relay as limits;
 use bytes::Bytes;
 use std::{
     io,
@@ -33,7 +34,7 @@ impl AsyncWrite for Download {
             return Poll::Ready(Ok(0));
         }
         ready!(self.0.poll_reserve(cx)).map_err(|_| io::ErrorKind::BrokenPipe)?;
-        let n = buf.len().min(16384);
+        let n = buf.len().min(limits::DOWNLOAD_FRAME_BYTES);
         self.0
             .send_item(Bytes::copy_from_slice(&buf[..n]))
             .map_err(|_| io::ErrorKind::BrokenPipe)?;
@@ -55,11 +56,17 @@ mod tests {
     #[tokio::test]
     async fn bounded_frames_and_fin() {
         let (mut output, mut input) = channel();
-        output.write_all(&vec![1u8; 32768]).await.unwrap();
+        output
+            .write_all(&vec![1u8; 2 * limits::DOWNLOAD_FRAME_BYTES])
+            .await
+            .unwrap();
         assert_eq!(input.capacity(), 0);
         output.shutdown().await.unwrap();
         for _ in 0..2 {
-            assert_eq!(input.recv().await.unwrap().len(), 16384);
+            assert_eq!(
+                input.recv().await.unwrap().len(),
+                limits::DOWNLOAD_FRAME_BYTES
+            );
         }
         assert!(input.recv().await.is_none());
     }

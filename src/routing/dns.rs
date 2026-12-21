@@ -119,7 +119,11 @@ impl Dns {
                 TokioResolver::builder_with_config(cfg, TokioConnectionProvider::default());
             let opts = builder.options_mut();
             opts.ip_strategy = strategy;
-            opts.cache_size = if c.disable_cache { 0 } else { 2048 };
+            opts.cache_size = if c.disable_cache {
+                0
+            } else {
+                crate::consts::routing::DNS_CACHE_ENTRIES
+            };
             opts.use_hosts_file = if c.use_system_hosts {
                 ResolveHosts::Always
             } else {

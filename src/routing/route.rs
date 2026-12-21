@@ -140,7 +140,7 @@ impl Rule {
                 ensure!(!expr.is_empty(), "empty user regexp");
                 user_patterns.push(
                     regex::RegexBuilder::new(expr)
-                        .size_limit(2 * 1024 * 1024)
+                        .size_limit(crate::consts::routing::REGEX_SIZE_BYTES)
                         .build()
                         .context("invalid user regexp")?,
                 );

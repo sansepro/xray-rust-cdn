@@ -11,7 +11,7 @@ pub(super) struct Input {
 impl Input {
     pub(super) async fn more(&mut self) -> Result<bool> {
         if self.buf.capacity() == self.buf.len() {
-            self.buf.reserve(2048);
+            self.buf.reserve(limits::VLESS_READ_BYTES);
         }
         Ok(self.wire.read_buf(&mut self.buf).await? > 0)
     }

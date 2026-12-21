@@ -1,4 +1,5 @@
 //! Fixed-cardinality counters. Never include a URL, user ID, address or header.
+use crate::consts::xhttp as limits;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -32,20 +33,20 @@ impl StreamSample {
     }
 
     fn crossed(&mut self, period: u64, n: usize) -> bool {
-        const MIN: usize = 128 * 1024;
         if self.period != period {
             self.period = period;
             self.bytes = 0;
         }
-        if self.bytes >= MIN {
+        if self.bytes >= limits::STREAM_SAMPLE_BYTES {
             return false;
         }
         self.bytes += n;
-        self.bytes >= MIN
+        self.bytes >= limits::STREAM_SAMPLE_BYTES
     }
 }
 
 static GAP: LazyLock<Timing> = LazyLock::new(Timing::default);
+static PACE: LazyLock<Timing> = LazyLock::new(Timing::default);
 static WRITE: LazyLock<Timing> = LazyLock::new(Timing::default);
 
 pub(crate) struct Watch(&'static Timing, std::time::Instant, bool);
@@ -64,7 +65,7 @@ impl Drop for Watch {
         if self.2 {
             return;
         }
-        if us >= 10000 {
+        if us >= limits::SLOW_EVENT_US {
             self.0.slow.fetch_add(1, Relaxed);
         }
         self.0.max_us.fetch_max(us, Relaxed);
@@ -88,6 +89,9 @@ impl Timing {
 }
 pub(crate) fn sequence_gap() -> Option<Watch> {
     (*TIMING).then(|| GAP.start())
+}
+pub(crate) fn upload_pace() -> Option<Watch> {
+    (*TIMING).then(|| PACE.start())
 }
 pub(crate) fn tcp_write() -> Option<Watch> {
     (*TIMING).then(|| WRITE.start())
@@ -120,12 +124,12 @@ counters! {
     ID => "invalidSessionId", XFF => "invalidForwardedFor", SEQ => "invalidSequence",
     NO_SEQ => "payloadWithoutSequence", PAYLOAD => "invalidOrMissingPayload", LARGE => "payloadTooLarge",
     DOWNLOAD => "downloadOpened", FIRST => "uploadStarted", NO_DOWNLOAD => "downloadMissing",
-    WAITERS => "waitersFull", STALL => "waitTimeout", SLOTS => "sessionLimit",
+    PACED_WAIT => "pacedWait", WAITERS => "waitersFull", STALL => "waitTimeout", SLOTS => "sessionLimit",
     MEMORY => "budgetRejected", PRESSURE => "budgetWait", PRIORITY => "priority",
     CONFLICT => "seqConflict", SECOND => "duplicateDownload", STRAY => "noSession",
     LATE => "late", GONE => "gone", CANCEL => "downloadClosed", RELAY_ERROR => "relayError",
     EARLY_CLOSE => "closeBeforeTcp", DRAIN => "drainStarted", DRAIN_CAP => "drainDeadline",
-    ADAPTIVE => "drainAdaptive", HOLD => "drainExtended", RESUMED => "drainResumed",
+    PACED_DRAIN => "pacedDrain", ADAPTIVE => "drainAdaptive", HOLD => "drainExtended", RESUMED => "drainResumed",
     ADDED => "apiAdded", REMOVED => "apiRemoved",
     TIMEOUT => "vlessHeaderTimeout", USER => "unknownUser", AUTH => "vlessAccepted",
 }
@@ -136,7 +140,8 @@ pub(super) static BUFFERED: AtomicU64 = AtomicU64::new(0);
 pub(super) static ABANDONED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static AFTER_CLOSE: AtomicU64 = AtomicU64::new(0);
 pub(super) static LATE_INPUT: AtomicU64 = AtomicU64::new(0);
-const DETAILS: [&Event; 29] = [
+const DETAILS: [&Event; 31] = [
+    &PACED_DRAIN,
     &ADAPTIVE,
     &HOLD,
     &RESUMED,
@@ -146,6 +151,7 @@ const DETAILS: [&Event; 29] = [
     &ADDED,
     &REMOVED,
     &AUTH,
+    &PACED_WAIT,
     &WAITERS,
     &STALL,
     &SLOTS,
@@ -238,10 +244,10 @@ impl Sample {
             self.busy.wrapping_sub(prev.busy),
             self.reordered.wrapping_sub(prev.reordered),
             self.outside.wrapping_sub(prev.outside),
-            self.buffered as f64 / 1048576.0,
-            self.abandoned.wrapping_sub(prev.abandoned) as f64 / 1048576.0,
-            self.after_close.wrapping_sub(prev.after_close) as f64 / 1048576.0,
-            self.late_input.wrapping_sub(prev.late_input) as f64 / 1048576.0,
+            self.buffered as f64 / crate::consts::MIB as f64,
+            self.abandoned.wrapping_sub(prev.abandoned) as f64 / crate::consts::MIB as f64,
+            self.after_close.wrapping_sub(prev.after_close) as f64 / crate::consts::MIB as f64,
+            self.late_input.wrapping_sub(prev.late_input) as f64 / crate::consts::MIB as f64,
         );
         use std::fmt::Write;
         for (i, event) in DETAILS.iter().enumerate() {
@@ -278,6 +284,7 @@ pub(crate) async fn report_upload() {
                 GAP.append(&mut line, "gap");
                 let _ = write!(line, " gapCancelled={}", GAP.cancelled.swap(0, Relaxed));
                 WRITE.append(&mut line, "write");
+                PACE.append(&mut line, "pace");
             }
             eprintln!("{line}");
         }
@@ -313,11 +320,11 @@ mod tests {
     #[test]
     fn stream_threshold_once_per_period() {
         let mut s = StreamSample::default();
-        assert!(!s.crossed(0, 131071));
+        assert!(!s.crossed(0, limits::STREAM_SAMPLE_BYTES - 1));
         assert!(s.crossed(0, 1));
-        assert!(!s.crossed(0, 131072));
+        assert!(!s.crossed(0, limits::STREAM_SAMPLE_BYTES));
         assert!(!s.crossed(1, 1));
-        assert!(s.crossed(3, 131072));
+        assert!(s.crossed(3, limits::STREAM_SAMPLE_BYTES));
     }
 
     #[test]

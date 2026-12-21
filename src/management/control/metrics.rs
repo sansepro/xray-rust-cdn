@@ -1,11 +1,12 @@
 use super::*;
+use crate::consts::management as limits;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
 };
 
 async fn reply(mut socket: TcpStream, node: &Node) -> std::io::Result<()> {
-    let mut req = vec![0u8; 4096];
+    let mut req = vec![0u8; limits::METRICS_REQUEST_BYTES];
     let mut len = 0;
     while len < req.len() && !req[..len].windows(4).any(|s| s == b"\r\n\r\n") {
         let n = socket.read(&mut req[len..]).await?;
@@ -45,7 +46,7 @@ pub async fn metrics(node: Arc<Node>, addr: Option<std::net::SocketAddr>) -> any
         return std::future::pending().await;
     };
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    let slots = Arc::new(tokio::sync::Semaphore::new(64));
+    let slots = Arc::new(tokio::sync::Semaphore::new(limits::METRICS_CONNECTIONS));
     loop {
         let permit = slots.clone().acquire_owned().await?;
         let (socket, _) = listener.accept().await?;

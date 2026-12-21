@@ -77,6 +77,7 @@ impl handler_service_server::HandlerService for Api {
                 .into_iter()
                 .collect()
         };
+        drop(idx);
         Ok(Response::new(GetInboundUserResponse { users }))
     }
     async fn get_inbound_users_count(
@@ -85,8 +86,8 @@ impl handler_service_server::HandlerService for Api {
     ) -> Rpc<GetInboundUsersCountResponse> {
         let node = self.0.check(&r.get_ref().tag)?;
         let idx = node.idx.read().unwrap();
-        Ok(Response::new(GetInboundUsersCountResponse {
-            count: idx.emails.len() as i64,
-        }))
+        let count = idx.emails.len() as i64;
+        drop(idx);
+        Ok(Response::new(GetInboundUsersCountResponse { count }))
     }
 }

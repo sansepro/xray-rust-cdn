@@ -1,7 +1,6 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hyper::HeaderMap;
-const MAX_FIELDS: usize = 256;
 
 // Scan the header list once. Reassemble by numeric index even if a proxy
 // reordered the fields. Missing, duplicate or empty fragments are errors.
@@ -22,7 +21,7 @@ pub(super) fn decode<'a>(
             return Ok(());
         }
         let index = suffix.parse::<usize>().map_err(|_| 400u16)?;
-        if index >= MAX_FIELDS || value.is_empty() {
+        if index >= limits::MAX_FIELDS || value.is_empty() {
             return Err(400);
         }
         if index >= fields.len() {
@@ -106,11 +105,14 @@ mod tests {
     use super::*;
     #[test]
     fn large_fragment_boundaries_reuse_and_rejection() {
-        let budget = Arc::new(Semaphore::new(32768));
+        let budget = Arc::new(Semaphore::new(limits::POOLED_PACKET_BYTES));
         for seed in [11, 33, 255] {
-            let raw: Vec<u8> = (0..32768).map(|i| (i * 7 + seed) as u8).collect();
+            let raw: Vec<u8> = (0..limits::POOLED_PACKET_BYTES)
+                .map(|i| (i * 7 + seed) as u8)
+                .collect();
             let wire = URL_SAFE_NO_PAD.encode(&raw);
-            for size in [4095, 4096, 4097] {
+            let size = crate::consts::fixtures::FRAGMENT_BYTES;
+            for size in [size - 1, size, size + 1] {
                 let mut h = HeaderMap::new();
                 for (i, c) in wire.as_bytes().chunks(size).enumerate().rev() {
                     let name =
@@ -119,10 +121,18 @@ mod tests {
                     h.append(name, hyper::header::HeaderValue::from_bytes(c).unwrap());
                 }
                 let acquire = |n| budget.clone().try_acquire_many_owned(n).ok();
-                assert_eq!(decode(&h, "rand", false, 32768, acquire).unwrap().data, raw);
+                assert_eq!(
+                    decode(&h, "rand", false, limits::POOLED_PACKET_BYTES, acquire)
+                        .unwrap()
+                        .data,
+                    raw
+                );
                 h.insert("rand-1", "!".repeat(size).parse().unwrap());
-                assert_eq!(decode(&h, "rand", false, 32768, acquire).err(), Some(400));
-                assert_eq!(budget.available_permits(), 32768);
+                assert_eq!(
+                    decode(&h, "rand", false, limits::POOLED_PACKET_BYTES, acquire).err(),
+                    Some(400)
+                );
+                assert_eq!(budget.available_permits(), limits::POOLED_PACKET_BYTES);
             }
         }
     }
@@ -144,7 +154,7 @@ mod tests {
     }
     #[test]
     fn splits_and_invalid_fields() {
-        let budget = Arc::new(Semaphore::new(1024));
+        let budget = Arc::new(Semaphore::new(crate::consts::KIB));
         let acquire = |n| budget.clone().try_acquire_many_owned(n).ok();
         for cookie in [true, false] {
             for chunk in 1..=24 {
@@ -180,6 +190,6 @@ mod tests {
         h.insert("rand-0", "AA".parse().unwrap());
         h.append("rand-1", "AA".parse().unwrap());
         assert_eq!(decode(&h, "rand", false, 20, acquire).err(), Some(400));
-        assert_eq!(budget.available_permits(), 1024);
+        assert_eq!(budget.available_permits(), crate::consts::KIB);
     }
 }

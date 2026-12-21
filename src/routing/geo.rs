@@ -1,3 +1,4 @@
+use crate::consts::routing as limits;
 use crate::xray::common::geodata::{GeoIp, GeoSite};
 use anyhow::{Context, Result, bail, ensure};
 use ipnet::IpNet;
@@ -35,12 +36,11 @@ fn entry<M: Message + Default>(name: &str, code: &str, private: &[u8]) -> Result
         return Ok(M::decode(private)?);
     }
     let mut bytes = Vec::new();
-    const MAX: u64 = 128 * 1024 * 1024;
     std::fs::File::open(&path)
         .with_context(|| format!("cannot open {}", path.display()))?
-        .take(MAX + 1)
+        .take(limits::MAX_GEODATA_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= MAX as usize, "oversize geodata");
+    ensure!(bytes.len() <= limits::MAX_GEODATA_BYTES, "oversize geodata");
     let mut data = &bytes[..];
     while !data.is_empty() {
         let raw = field(&mut data)?;
@@ -105,7 +105,7 @@ impl Domains {
             0 => self.substring.push(text.to_ascii_lowercase()),
             1 => self.patterns.push(
                 regex::RegexBuilder::new(text)
-                    .size_limit(2 * 1024 * 1024)
+                    .size_limit(limits::REGEX_SIZE_BYTES)
                     .build()
                     .context("invalid domain regexp")?,
             ),

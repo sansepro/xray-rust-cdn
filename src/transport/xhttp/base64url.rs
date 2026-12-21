@@ -77,8 +77,9 @@ mod tests {
     use super::*;
     #[test]
     fn exact_slices_and_tails() {
-        let data: Vec<u8> = (0..=32768).map(|i| (i * 37 + i / 7) as u8).collect();
-        for n in (0..400).chain(3066..3076).chain(32760..=32768) {
+        let end = crate::consts::xhttp::POOLED_PACKET_BYTES;
+        let data: Vec<u8> = (0..=end).map(|i| (i * 37 + i / 7) as u8).collect();
+        for n in (0..400).chain(3066..3076).chain(end - 8..=end) {
             let mut out = vec![0xab; n + 2];
             let encoded = URL_SAFE_NO_PAD.encode(&data[..n]);
             assert_eq!(decode(encoded.as_bytes(), &mut out[1..=n]), Ok(n));

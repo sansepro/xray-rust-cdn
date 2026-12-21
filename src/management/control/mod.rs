@@ -46,6 +46,7 @@ impl Meter {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
+        drop(guard);
         Visit(self.clone(), ip)
     }
 }

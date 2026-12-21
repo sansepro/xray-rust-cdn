@@ -55,7 +55,7 @@ fn encode(id: u16, addr: SocketAddr, xudp: bool, data: &[u8]) -> Vec<u8> {
 }
 // Only retain a read buffer per worker, never per destination.
 pub(crate) fn receive(sock: &UdpSocket) -> std::io::Result<Vec<u8>> {
-    thread_local! {static BUF:std::cell::RefCell<Box<[u8]>>=std::cell::RefCell::new(vec![0;65535].into_boxed_slice());}
+    thread_local! {static BUF:std::cell::RefCell<Box<[u8]>>=std::cell::RefCell::new(vec![0;limits::UDP_BUFFER_BYTES].into_boxed_slice());}
     BUF.with(|b| {
         let mut b = b.borrow_mut();
         let n = sock.try_recv(&mut b)?;
@@ -132,7 +132,7 @@ pub(super) async fn relay(
                 )
             };
             let n = input.take(2).await?.get_u16() as usize;
-            ensure!(n <= 65507);
+            ensure!(n <= limits::MAX_UDP_PAYLOAD_BYTES);
             let packet = input.take(n).await?;
             if n == 0 {
                 continue;
@@ -174,7 +174,10 @@ pub(super) async fn relay(
                             break;
                         }
                         match receive(&receiver) {
-                            Ok(buf) if !buf.is_empty() && buf.len() <= 65507 => {
+                            Ok(buf)
+                                if !buf.is_empty()
+                                    && buf.len() <= limits::MAX_UDP_PAYLOAD_BYTES =>
+                            {
                                 if tx.send((id, peer, buf, valid.clone())).await.is_err() {
                                     break;
                                 }
@@ -210,7 +213,7 @@ pub(super) async fn relay(
                 }
             }
             let response = encode(id, peer, xudp, &packet);
-            for part in response.chunks(16384) {
+            for part in response.chunks(limits::DOWNLOAD_FRAME_BYTES) {
                 output.send(user, part).await?;
             }
             activity.send_replace(());

@@ -3,9 +3,6 @@
 use super::*;
 use tokio::sync::OwnedSemaphorePermit;
 
-const HEADROOM: usize = 4 * 1024 * 1024;
-const WAIT_HEADERS: usize = 16 * 1024 * 1024;
-
 pub(super) struct Budget {
     regular: Arc<Semaphore>,
     heads: Arc<Semaphore>,
@@ -14,9 +11,13 @@ pub(super) struct Budget {
 impl Budget {
     pub fn new(header_limit: usize) -> Self {
         Self {
-            regular: Arc::new(Semaphore::new(BUDGET - HEADROOM)),
-            heads: Arc::new(Semaphore::new(HEADROOM)),
-            waiting: Semaphore::new((WAIT_HEADERS / header_limit).min(256)),
+            regular: Arc::new(Semaphore::new(
+                limits::UPLOAD_BUDGET_BYTES - limits::HEAD_RESERVE_BYTES,
+            )),
+            heads: Arc::new(Semaphore::new(limits::HEAD_RESERVE_BYTES)),
+            waiting: Semaphore::new(
+                (limits::WAIT_HEADER_BUDGET_BYTES / header_limit).min(limits::MAX_BUDGET_WAITERS),
+            ),
         }
     }
 
@@ -67,8 +68,10 @@ mod tests {
     #[tokio::test]
     async fn future_packet_waits_until_it_becomes_head() {
         use tokio::io::AsyncReadExt;
-        let budget = Budget::new(65536);
-        let all = budget.try_regular((BUDGET - HEADROOM) as u32).unwrap();
+        let budget = Budget::new(crate::consts::fixtures::HEADER_BYTES);
+        let all = budget
+            .try_regular((limits::UPLOAD_BUDGET_BYTES - limits::HEAD_RESERVE_BYTES) as u32)
+            .unwrap();
         let q = Window::new(4);
         let mut r = window::Reader::new(q.clone());
         let next = budget.wait(&q, 1, 1);
@@ -94,13 +97,18 @@ mod tests {
                 .unwrap(),
         );
         drop(all);
-        assert_eq!(budget.heads.available_permits(), HEADROOM);
-        assert_eq!(budget.regular.available_permits(), BUDGET - HEADROOM);
+        assert_eq!(budget.heads.available_permits(), limits::HEAD_RESERVE_BYTES);
+        assert_eq!(
+            budget.regular.available_permits(),
+            limits::UPLOAD_BUDGET_BYTES - limits::HEAD_RESERVE_BYTES
+        );
     }
     #[tokio::test]
     async fn closed_reader_releases_pending_slot() {
-        let b = Budget::new(65536);
-        let _all = b.try_regular((BUDGET - HEADROOM) as u32).unwrap();
+        let b = Budget::new(crate::consts::fixtures::HEADER_BYTES);
+        let _all = b
+            .try_regular((limits::UPLOAD_BUDGET_BYTES - limits::HEAD_RESERVE_BYTES) as u32)
+            .unwrap();
         let q = Window::new(4);
         let r = window::Reader::new(q.clone());
         let f = b.wait(&q, 2, 1);
@@ -109,6 +117,6 @@ mod tests {
         assert_eq!(b.waiting.available_permits(), 255);
         drop(r);
         assert_eq!(f.await.unwrap_err(), 410);
-        assert_eq!(b.waiting.available_permits(), 256);
+        assert_eq!(b.waiting.available_permits(), limits::MAX_BUDGET_WAITERS);
     }
 }

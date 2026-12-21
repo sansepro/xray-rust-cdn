@@ -1,4 +1,5 @@
 use crate::config::cdn_env::SessionScope;
+use crate::consts::xhttp as limits;
 use crate::relay::{Peer, Service};
 use crate::transport::download::{self, Download};
 use anyhow::{Result, ensure};
@@ -75,14 +76,13 @@ use diagnostics as diag;
 mod base64url;
 mod budget;
 mod payload;
+mod pressure;
 mod window;
 use ipnet::IpNet;
 use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 pub(crate) use window::Reader;
 use window::{Packet, Window};
-const SHARDS: usize = 64;
-const BUDGET: usize = 128 * 1024 * 1024;
 static DUP: AtomicU64 = AtomicU64::new(0);
 static REORDER: AtomicU64 = AtomicU64::new(0);
 static WAIT: AtomicU64 = AtomicU64::new(0);
@@ -135,7 +135,7 @@ struct Shard {
 impl Shard {
     fn finish(&mut self, key: &Key, hash: u64) {
         self.live.remove(key);
-        if self.closed.len() == 256 {
+        if self.closed.len() == limits::CLOSED_PER_SHARD {
             self.closed.pop_front();
         }
         self.closed.push_back((hash, std::time::Instant::now()));
@@ -160,7 +160,7 @@ pub struct Http {
     padding: (usize, usize),
     budget: budget::Budget,
     slots: Arc<Semaphore>,
-    sessions: [Mutex<Shard>; SHARDS],
+    sessions: [Mutex<Shard>; limits::SHARDS],
     hash: RandomState,
     trusted: Vec<IpNet>,
     pub(crate) session_scope: SessionScope,
@@ -297,9 +297,17 @@ impl Http {
             );
         }
 
-        bounds(cfg.sc_stream_up_server_secs.take(), (20, 80), 86400)?;
-        bounds(cfg.id_length.take(), (0, 0), 128)?;
-        bounds(cfg.uplink_chunk_size.take(), (0, 0), 1048576)?;
+        bounds(
+            cfg.sc_stream_up_server_secs.take(),
+            (20, 80),
+            limits::MAX_STREAM_UP_SECS,
+        )?;
+        bounds(cfg.id_length.take(), (0, 0), limits::MAX_SESSION_ID_BYTES)?;
+        bounds(
+            cfg.uplink_chunk_size.take(),
+            (0, 0),
+            limits::MAX_CHUNK_BYTES,
+        )?;
         ensure!(
             cfg.mode == "packet-up",
             "CDN edition requires mode packet-up"
@@ -335,23 +343,29 @@ impl Http {
         );
         let max_post = bounds(
             cfg.sc_max_each_post_bytes.take(),
-            (1000000, 1000000),
-            4 * 1024 * 1024,
+            (limits::DEFAULT_POST_BYTES, limits::DEFAULT_POST_BYTES),
+            limits::MAX_POST_BYTES,
         )?
         .1;
-        let padding = bounds(cfg.x_padding_bytes.take(), (100, 1000), 8192)?;
+        let padding = bounds(
+            cfg.x_padding_bytes.take(),
+            limits::DEFAULT_PADDING_BYTES,
+            limits::MAX_PADDING_BYTES,
+        )?;
         if cfg.sc_max_buffered_posts == 0 {
             cfg.sc_max_buffered_posts = 30
         }
         ensure!(
-            cfg.sc_max_buffered_posts <= 256,
-            "scMaxBufferedPosts limit 256"
+            cfg.sc_max_buffered_posts <= limits::MAX_BUFFERED_POSTS,
+            "scMaxBufferedPosts limit {}",
+            limits::MAX_BUFFERED_POSTS
         );
         if cfg.server_max_header_bytes == 0 {
-            cfg.server_max_header_bytes = 32768
+            cfg.server_max_header_bytes = limits::DEFAULT_HEADER_BYTES
         }
         ensure!(
-            (8192..=1048576).contains(&cfg.server_max_header_bytes),
+            (limits::MIN_HEADER_BYTES..=limits::MAX_HEADER_BYTES)
+                .contains(&cfg.server_max_header_bytes),
             "unsupported serverMaxHeaderBytes"
         );
         ensure!(
@@ -388,7 +402,7 @@ impl Http {
             cfg,
             max_post,
             padding,
-            slots: Arc::new(Semaphore::new(4096)),
+            slots: Arc::new(Semaphore::new(limits::MAX_SESSIONS)),
             sessions: std::array::from_fn(|_| Mutex::default()),
             hash: RandomState::new(),
             trusted,
@@ -401,22 +415,43 @@ impl Http {
         peer: Peer,
         mut stop: tokio::sync::watch::Receiver<()>,
     ) -> Result<()> {
-        let svc = service_fn(move |req| {
+        let direct = !self
+            .trusted
+            .iter()
+            .any(|net| net.contains(&peer.remote.ip().to_canonical()));
+        let reads =
+            (direct && srv.speed.enabled()).then(|| Arc::new(pressure::Pressure::default()));
+        let streams = if reads.is_some()
+            && self.cfg.server_max_header_bytes <= limits::HTTP2_PACED_HEADER_BYTES
+        {
+            limits::HTTP2_PACED_STREAMS
+        } else {
+            limits::HTTP2_MAX_STREAMS
+        };
+        let stream = pressure::Socket::new(stream, reads.clone());
+        let svc = service_fn(move |req: Request<Incoming>| {
+            let reads = reads
+                .as_ref()
+                .filter(|_| req.version() == hyper::Version::HTTP_2)
+                .cloned();
             let srv = srv.clone();
             async move {
-                let reply = srv.http.request(req, srv.clone(), peer).await;
+                let reply = srv
+                    .http
+                    .request(req, srv.clone(), peer, reads.as_deref())
+                    .await;
                 Ok::<_, Infallible>(reply)
             }
         });
         let mut builder = Builder::new(TokioExecutor::new());
         builder
             .http2()
-            .max_concurrent_streams(128)
-            .max_send_buf_size(65536)
+            .max_concurrent_streams(streams)
+            .max_send_buf_size(limits::HTTP2_SEND_BUFFER_BYTES)
             .max_header_list_size(self.cfg.server_max_header_bytes);
         builder
             .http1()
-            .max_headers(320)
+            .max_headers(limits::HTTP1_MAX_HEADERS)
             .max_buf_size(self.cfg.server_max_header_bytes as usize)
             .timer(hyper_util::rt::TokioTimer::new())
             .header_read_timeout(Duration::from_secs(15));
@@ -489,7 +524,24 @@ impl Http {
             Some(Scope::Direct(ip))
         }
     }
-    async fn request(&self, req: Request<Incoming>, srv: Arc<Service>, mut peer: Peer) -> Reply {
+    fn bound_window(&self, index: usize, key: &Key) -> Option<Arc<Window>> {
+        let shard = self.sessions[index].lock().unwrap();
+        let window = shard
+            .live
+            .get(key)
+            .filter(|s| s.download.is_none())
+            .map(|s| s.window.clone());
+        drop(shard);
+        window
+    }
+
+    async fn request(
+        &self,
+        req: Request<Incoming>,
+        srv: Arc<Service>,
+        mut peer: Peer,
+        reads: Option<&pressure::Pressure>,
+    ) -> Reply {
         diag::HTTP.record();
         if req.method() != Method::GET {
             return simple(405);
@@ -531,7 +583,7 @@ impl Http {
         }
 
         if id.is_empty()
-            || id.len() > 128
+            || id.len() > limits::MAX_SESSION_ID_BYTES
             || !id
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
@@ -543,7 +595,10 @@ impl Http {
         };
         let key = (scope, SessionId::from_slice(id.as_bytes()));
         let hash = self.hash.hash_one(&key);
-        let index = hash as usize % SHARDS;
+        if let Some(p) = reads {
+            p.observe(hash);
+        }
+        let index = hash as usize % limits::SHARDS;
         if seq.is_none() {
             let name = &self.cfg.uplink_data_key;
             let payload = if self.cfg.uplink_data_placement == "header" {
@@ -577,13 +632,9 @@ impl Http {
                 Err(503) => {
                     // A saturated upload may only wait on its original, bound
                     // session. Never reattach to another session after awaiting.
-                    let window = {
-                        let shard = self.sessions[index].lock().unwrap();
-                        let Some(slot) = shard.live.get(&key).filter(|s| s.download.is_none())
-                        else {
-                            return diag::MEMORY.reject(503);
-                        };
-                        slot.window.clone()
+                    let window = self.bound_window(index, &key);
+                    let Some(window) = window else {
+                        return diag::MEMORY.reject(503);
                     };
                     let permit = match self.budget.wait(&window, n, required).await {
                         Ok(p) => p,
@@ -601,7 +652,7 @@ impl Http {
                         Err(code) => return diag::PAYLOAD.reject(code),
                     };
                     drop(req);
-                    return Self::enqueue(window, n, packet).await;
+                    return Self::enqueue(window, n, packet, reads).await;
                 }
                 Err(400) => return diag::PAYLOAD.reject(400),
                 Err(413) => return diag::LARGE.reject(413),
@@ -611,6 +662,7 @@ impl Http {
         } else {
             None
         };
+        // Keep the guard and entry borrows outside the async suspension point.
         let window = {
             let mut sessions = self.sessions[index].lock().unwrap();
             let Shard { live, closed } = &mut *sessions;
@@ -669,14 +721,21 @@ impl Http {
                 diag::DOWNLOAD.record();
                 return self.response(reader, guard);
             }
-            slot.window.clone()
+            let window = slot.window.clone();
+            drop(sessions);
+            window
         };
         let (n, data) = item.unwrap();
         drop(req);
-        Self::enqueue(window, n, data).await
+        Self::enqueue(window, n, data, reads).await
     }
-    async fn enqueue(window: Arc<Window>, n: u64, data: Packet) -> Reply {
-        let status = window.insert(n, data).await;
+    async fn enqueue(
+        window: Arc<Window>,
+        n: u64,
+        data: Packet,
+        reads: Option<&pressure::Pressure>,
+    ) -> Reply {
+        let status = window.admit(n, data, reads).await;
         if status == 200 {
             if n == 0 {
                 diag::FIRST.record();

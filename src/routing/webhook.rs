@@ -1,3 +1,4 @@
+use crate::consts::routing as limits;
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use http_body_util::Full;
@@ -35,8 +36,8 @@ pub struct Hook {
     seen: Mutex<(Instant, HashMap<String, Option<Instant>>)>,
 }
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-static JOBS: Semaphore = Semaphore::const_new(32);
-static QUEUE: Semaphore = Semaphore::const_new(256);
+static JOBS: Semaphore = Semaphore::const_new(limits::WEBHOOK_WORKERS);
+static QUEUE: Semaphore = Semaphore::const_new(limits::WEBHOOK_QUEUE);
 static SENT: AtomicU64 = AtomicU64::new(0);
 static FAIL: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
@@ -44,11 +45,15 @@ static DUPLICATES: AtomicU64 = AtomicU64::new(0);
 pub fn snapshot() -> serde_json::Value {
     serde_json::json!({"delivered":SENT.load(Relaxed),"failed":FAIL.load(Relaxed),
     "dropped":DROPPED.load(Relaxed),"duplicates":DUPLICATES.load(Relaxed),
-    "pending":256-QUEUE.available_permits()})
+    "pending":limits::WEBHOOK_QUEUE - QUEUE.available_permits()})
 }
 pub async fn drain() {
     // At shutdown do not hold up the process indefinitely on a slow receiver.
-    let _ = tokio::time::timeout(Duration::from_secs(1), QUEUE.acquire_many(256)).await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(1),
+        QUEUE.acquire_many(limits::WEBHOOK_QUEUE as u32),
+    )
+    .await;
 }
 pub struct Event<'a> {
     pub email: &'a str,
@@ -136,13 +141,16 @@ impl Hook {
             }
         }
         let Ok(permit) = QUEUE.try_acquire() else {
+            drop(seen);
             DROPPED.fetch_add(1, Relaxed);
             crate::logs::error(&anyhow::anyhow!("webhook queue full"));
             return;
         };
         let key = seen
             .as_mut()
-            .filter(|cache| cache.1.len() < 65536 || cache.1.contains_key(ev.email))
+            .filter(|cache| {
+                cache.1.len() < limits::WEBHOOK_DEDUP_ENTRIES || cache.1.contains_key(ev.email)
+            })
             .map(|cache| {
                 cache.1.insert(ev.email.to_owned(), None);
                 ev.email.to_owned()
@@ -173,6 +181,7 @@ impl Hook {
                 } else {
                     seen.1.remove(&key);
                 }
+                drop(seen);
             }
             match result {
                 Ok(()) => {

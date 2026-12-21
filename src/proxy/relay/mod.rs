@@ -1,3 +1,4 @@
+use crate::consts::relay as limits;
 use crate::control::{Client, Node};
 use crate::xhttp::diagnostics as diag;
 use anyhow::{Context, Result, bail, ensure};
@@ -33,6 +34,7 @@ pub struct Policy {
     handshake: Duration,
     pub(crate) idle: Duration,
     pub(crate) uplink_only: Duration,
+    paced_drain: Duration,
     pub(crate) downlink_only: Duration,
 }
 impl Policy {
@@ -52,6 +54,10 @@ impl Policy {
             handshake: seconds("handshake", 12)?,
             idle: seconds("connIdle", 300)?,
             uplink_only: seconds("uplinkOnly", 5)?,
+            // Explicit policy still wins. Only a paced TCP half-close can use
+            // the extended default and only while a queued write makes progress.
+            paced_drain: seconds("uplinkOnly", limits::PACED_DRAIN_MAX_SECS)?
+                .min(Duration::from_secs(limits::PACED_DRAIN_MAX_SECS)),
             downlink_only: seconds("downlinkOnly", 5)?,
         };
         ensure!(
@@ -118,7 +124,7 @@ impl Service {
             );
         }
         let srv = Arc::new(self);
-        let slots = Arc::new(Semaphore::new(8192));
+        let slots = Arc::new(Semaphore::new(limits::MAX_CONNECTIONS));
         loop {
             let permit = slots.clone().acquire_owned().await?;
             let (socket, peer) = match listener.accept().await {
@@ -262,7 +268,7 @@ impl Service {
                 if ready {
                     pre = timeout(self.policy.handshake, body.chunk()).await??;
                     let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
-                    while crate::sniff::partial(&pre) && pre.len() < 8192 {
+                    while crate::sniff::partial(&pre) && pre.len() < limits::SNIFF_THRESHOLD_BYTES {
                         if body.input.buf.is_empty() {
                             match tokio::time::timeout_at(deadline, body.input.more()).await {
                                 Ok(Ok(true)) => {}
@@ -315,6 +321,9 @@ impl Service {
         let speed = self.speed.bind(&user);
         let draining = std::sync::atomic::AtomicBool::new(false);
         let queue = body.input.wire.drain_state();
+        if let Some(rate) = speed {
+            queue.allow_pending(rate.upload_budget());
+        }
         let same_user = || {
             self.node
                 .lookup(&user.id)
@@ -352,7 +361,9 @@ impl Service {
             for prefix in [pre, body.input.buf] {
                 for part in prefix.chunks(speed.map_or(usize::MAX, |f| f.quantum)) {
                     if let Some(rate) = speed {
+                        let pacing = diag::upload_pace();
                         rate.pace(true, part.len()).await;
+                        drop(pacing);
                         if draining.load(Relaxed) && !same_user() {
                             return Ok(());
                         }
@@ -369,14 +380,21 @@ impl Service {
             loop {
                 // A short write advances only its committed prefix. The reader
                 // retains the packet and its budget across wakeups and FIN.
-                let chunk = reader.chunk().await.context("TCP uplink read")?;
+                // Release one XHTTP slot per paced packet. Vectored writes
+                // still batch immediately available data on unlimited flows.
+                let chunk = reader
+                    .chunk(speed.is_none())
+                    .await
+                    .context("TCP uplink read")?;
                 // Carry unused credit across short writes, accounting only
                 // bytes committed to TCP. Deliberate pacing is not socket delay.
                 if grant == 0
                     && let Some(rate) = speed
                 {
                     grant = rate.quantum.min(chunk.len());
+                    let pacing = diag::upload_pace();
                     rate.pace(true, grant).await;
+                    drop(pacing);
                 }
                 if draining.load(Relaxed) && !same_user() {
                     return Ok(());
@@ -407,7 +425,7 @@ impl Service {
             }
         };
         let downlink = async {
-            let mut buf = BytesMut::with_capacity(2048);
+            let mut buf = BytesMut::with_capacity(limits::INITIAL_DOWNLOAD_BYTES);
             let mut full_reads = 0;
             loop {
                 let n = source
@@ -433,7 +451,7 @@ impl Service {
                     }
                     rate.pace(false, n).await;
                 }
-                if !output.first && n >= 8192 {
+                if !output.first && n >= limits::LARGE_READ_BYTES {
                     // Transfer full frames by ownership. Reuse scratch for short reads.
                     let frame = std::mem::take(&mut buf).freeze();
                     output
@@ -441,7 +459,7 @@ impl Service {
                         .frame(frame)
                         .await
                         .context("TCP downlink frame")?;
-                    buf = BytesMut::with_capacity(16384);
+                    buf = BytesMut::with_capacity(limits::DOWNLOAD_FRAME_BYTES);
                 } else {
                     output
                         .send(&user, &buf[..n])
@@ -451,14 +469,14 @@ impl Service {
                 activity();
                 self.count(&user, false, n);
                 buf.clear();
-                if buf.capacity() < 16384 {
+                if buf.capacity() < limits::DOWNLOAD_FRAME_BYTES {
                     full_reads = if n == buf.capacity() {
                         full_reads + 1
                     } else {
                         0
                     };
                     if full_reads >= 3 {
-                        buf.reserve(16384);
+                        buf.reserve(limits::DOWNLOAD_FRAME_BYTES);
                     }
                 }
             }
@@ -477,7 +495,12 @@ impl Service {
                 // Independent packet-up requests can lag the download FIN.
                 // Keep the existing authenticated socket and the same reader,
                 // including a partially written packet. Never redial.
-                let cap=self.policy.uplink_only.min(Duration::from_millis(1500));
+                let hard = if speed.is_some() {
+                    self.policy.paced_drain
+                } else {
+                    self.policy.uplink_only.min(Duration::from_secs(limits::RECOVERED_DRAIN_SECS))
+                };
+                let cap=hard.min(Duration::from_millis(limits::UPLINK_GRACE_MS));
                 if !cap.is_zero() && same_user() {
                     queue.begin();
                     diag::DRAIN.record();
@@ -485,7 +508,7 @@ impl Service {
                     activity();
                     let quiet=async {
                         loop {
-                            let end=epoch+Duration::from_millis(last.load(Relaxed))+Duration::from_millis(300);
+                            let end=epoch+Duration::from_millis(last.load(Relaxed))+Duration::from_millis(limits::DRAIN_QUIET_MS);
                             if end>tokio::time::Instant::now() {
                                 tokio::time::sleep_until(end).await;
                                 continue;
@@ -499,16 +522,37 @@ impl Service {
                             progress.notified().await;
                         }
                     };
-                    // A second long CDN gap may follow a first recovered gap.
-                    // Grant one extension only after proven progress, pending
-                    // bytes and continued authorization on the original socket.
-                    let deadline=async {
-                        let start=tokio::time::Instant::now();
-                        let hard=self.policy.uplink_only.min(Duration::from_secs(3));
-                        tokio::time::sleep_until(start+cap).await;
-                        if hard>cap && recovered.load(Relaxed) && same_user() && !queue.close_if_empty() {
-                            diag::ADAPTIVE.record();
-                            tokio::time::sleep_until(start+hard).await;
+                    let deadline = async {
+                        let start = tokio::time::Instant::now();
+                        let stop = start + hard;
+                        tokio::time::sleep_until(start + cap).await;
+                        if hard <= cap || !same_user() {
+                            return;
+                        }
+                        if speed.is_none() {
+                            // Existing one-time extension for a recovered CDN gap.
+                            if recovered.load(Relaxed) {
+                                diag::ADAPTIVE.record();
+                                tokio::time::sleep_until(stop).await;
+                            }
+                            return;
+                        }
+                        // Freeze the tail. Only successful writes renew this
+                        // idle deadline. Incoming GETs cannot prolong it.
+                        queue.seal();
+                        let mut extended = false;
+                        loop {
+                            let now = tokio::time::Instant::now();
+                            let written = epoch + Duration::from_millis(last.load(Relaxed));
+                            let until = (written + cap).min(stop);
+                            if now >= until || !same_user() {
+                                break;
+                            }
+                            if !extended {
+                                diag::PACED_DRAIN.record();
+                                extended = true;
+                            }
+                            tokio::time::sleep_until(until).await;
                         }
                     };
                     tokio::select!{
@@ -653,6 +697,25 @@ mod tests {
             "169.254.169.254",
         ] {
             assert!(!permitted(v.parse().unwrap(), false))
+        }
+    }
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_paced_drain_respects_explicit_policy() {
+        let default = Policy::new(serde_json::Value::Null).unwrap();
+        let max = limits::PACED_DRAIN_MAX_SECS;
+        assert_eq!(default.paced_drain, Duration::from_secs(max));
+        assert_eq!(default.uplink_only, Duration::from_secs(5));
+        for value in [0, 1, 5, max + 1] {
+            let config = serde_json::json!({"levels":{"0":{"uplinkOnly":value}}});
+            let policy = Policy::new(config).unwrap();
+            assert_eq!(policy.paced_drain, Duration::from_secs(value.min(max)));
+            assert_eq!(policy.uplink_only, Duration::from_secs(value));
         }
     }
 }

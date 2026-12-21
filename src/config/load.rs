@@ -1,13 +1,14 @@
+use crate::consts::MAX_CONFIG_BYTES;
 use anyhow::{Context, Result, ensure};
 use tokio::io::AsyncReadExt;
 pub(crate) async fn load(path: &str) -> Result<Vec<u8>> {
     if path == "stdin:" {
         let mut b = vec![];
         tokio::io::stdin()
-            .take(128 * 1024 * 1024 + 1)
+            .take(MAX_CONFIG_BYTES as u64 + 1)
             .read_to_end(&mut b)
             .await?;
-        ensure!(b.len() <= 128 * 1024 * 1024);
+        ensure!(b.len() <= MAX_CONFIG_BYTES);
         return Ok(b);
     }
     if path.starts_with('@') || path.starts_with('/') && path.contains(":/") {
@@ -19,10 +20,10 @@ pub(crate) async fn load(path: &str) -> Result<Vec<u8>> {
     }
     let file = tokio::fs::File::open(path).await?;
     let mut bytes = Vec::new();
-    file.take(128 * 1024 * 1024 + 1)
+    file.take(MAX_CONFIG_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .await?;
-    ensure!(bytes.len() <= 128 * 1024 * 1024, "configuration too large");
+    ensure!(bytes.len() <= MAX_CONFIG_BYTES, "configuration too large");
     Ok(bytes)
 }
 async fn fetch_config<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static>(
@@ -39,7 +40,7 @@ async fn fetch_config<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + U
         .body(Empty::<bytes::Bytes>::new())?;
     let response = client.send_request(req).await?;
     ensure!(response.status() == 200, "config HTTP request failed");
-    let bytes = Limited::new(response.into_body(), 128 * 1024 * 1024)
+    let bytes = Limited::new(response.into_body(), MAX_CONFIG_BYTES)
         .collect()
         .await
         .map_err(|_| anyhow::anyhow!("invalid config body"))?

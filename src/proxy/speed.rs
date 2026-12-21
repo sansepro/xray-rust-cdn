@@ -1,9 +1,11 @@
 //! FIFO pacing of authenticated VLESS payload. No timer task per user.
 //! Queue a user before joining the channel so slow users never block other UUIDs.
+use crate::consts::speed as limits;
+use crate::consts::xhttp;
 use anyhow::{Context, Result, ensure};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
-use tokio::sync::{Mutex as Queue, MutexGuard};
+use tokio::sync::{Mutex as Queue, MutexGuard, Semaphore};
 use tokio::time::{Duration, Instant, sleep_until};
 use uuid::Uuid;
 
@@ -48,7 +50,7 @@ impl Clock {
     fn charge(&self, next: &mut Instant, now: Instant, bytes: usize) {
         // One byte at 1 decimal Mbit/s costs 8000 ns. Allow timer jitter
         // up to 6 ms, with no accumulation of credit over idle periods.
-        let cost = (bytes as u64 * 8000).div_ceil(self.mbps as u64);
+        let cost = (bytes as u64 * limits::NS_PER_BYTE_AT_1_MBPS).div_ceil(self.mbps as u64);
         *next = (*next).max(now.checked_sub(Duration::from_millis(6)).unwrap_or(now))
             + Duration::from_nanos(cost);
     }
@@ -56,12 +58,19 @@ impl Clock {
 struct Duplex {
     up: Clock,
     down: Clock,
+    pending: Arc<Semaphore>,
 }
 impl Duplex {
     fn new(rate: u32) -> Self {
         Self {
             up: Clock::new(rate),
             down: Clock::new(rate),
+            // Permits count bytes; this does not preallocate payload buffers.
+            pending: Arc::new(Semaphore::new(
+                (rate as usize)
+                    .saturating_mul(xhttp::PACED_PENDING_BYTES_PER_MBPS)
+                    .min(xhttp::MAX_PACED_PENDING_BYTES),
+            )),
         }
     }
     fn lane(&self, up: bool) -> &Clock {
@@ -95,6 +104,9 @@ pub(crate) struct Limits {
     quantum: usize,
 }
 impl Limits {
+    pub(crate) fn enabled(&self) -> bool {
+        self.quantum != 0
+    }
     pub(crate) fn load() -> Result<Arc<Self>> {
         Ok(Arc::new(Self::new(
             setting("SPEED_USER")?,
@@ -112,7 +124,9 @@ impl Limits {
             per_user,
             users: Default::default(),
             channel: (channel != 0).then(|| Duplex::new(channel)),
-            quantum: (rate as usize).saturating_mul(1500).min(32768),
+            quantum: (rate as usize)
+                .saturating_mul(limits::QUANTUM_BYTES_PER_MBPS)
+                .min(limits::MAX_QUANTUM_BYTES),
         }
     }
     fn for_uuid(&self, id: Uuid) -> Arc<User> {
@@ -148,6 +162,16 @@ pub(crate) struct Flow<'a> {
     pub(crate) quantum: usize,
 }
 impl Flow<'_> {
+    pub(crate) fn upload_budget(self) -> Arc<Semaphore> {
+        // Share across sessions of this UUID, or across the whole process
+        // when only SPEED_CHANNEL is configured.
+        self.user
+            .or(self.channel)
+            .expect("active speed limit")
+            .pending
+            .clone()
+    }
+
     pub(crate) async fn pace(self, up: bool, bytes: usize) {
         if bytes == 0 {
             return;
@@ -158,6 +182,7 @@ impl Flow<'_> {
         } else {
             None
         };
+        // Keep the async user guard while joining the channel to preserve FIFO order.
         let channel = if let Some(r) = self.channel {
             let lane = r.lane(up);
             Some((lane, lane.turn().await))
@@ -191,7 +216,7 @@ mod tests {
         }
         let now = Instant::now();
         let mut next = now;
-        Clock::new(25).charge(&mut next, now, 31250);
+        Clock::new(25).charge(&mut next, now, crate::consts::fixtures::SPEED_SAMPLE_BYTES);
         assert_eq!(next - now, Duration::from_millis(10));
     }
     #[test]
@@ -213,18 +238,23 @@ mod tests {
         let f = Flow {
             user: Some(&user),
             channel: Some(&channel),
-            quantum: 31250,
+            quantum: crate::consts::fixtures::SPEED_SAMPLE_BYTES,
         };
         let start = *user.up.next.lock().await;
         let hold = channel.up.next.lock().await;
         assert!(
-            tokio::time::timeout(Duration::from_millis(5), f.pace(true, 31250))
-                .await
-                .is_err()
+            tokio::time::timeout(
+                Duration::from_millis(5),
+                f.pace(true, crate::consts::fixtures::SPEED_SAMPLE_BYTES)
+            )
+            .await
+            .is_err()
         );
         assert_eq!(start, *user.up.next.lock().await);
-        f.pace(false, 31250).await;
+        f.pace(false, crate::consts::fixtures::SPEED_SAMPLE_BYTES)
+            .await;
         drop(hold);
-        f.pace(true, 31250).await;
+        f.pace(true, crate::consts::fixtures::SPEED_SAMPLE_BYTES)
+            .await;
     }
 }

@@ -99,7 +99,7 @@ impl Options {
         }
         if let Some(tfo) = &self.tcp_fast_open {
             let n = match tfo {
-                FastOpen::Enabled(true) => 256,
+                FastOpen::Enabled(true) => crate::consts::relay::FAST_OPEN_QUEUE,
                 FastOpen::Enabled(false) => 0,
                 FastOpen::Queue(n) => i32::try_from(*n)?,
             };
@@ -137,7 +137,7 @@ impl Options {
                 .context("sockopt.tcpUserTimeout")?
         }
         s.bind(&addr.into())?;
-        s.listen(1024)?;
+        s.listen(crate::consts::relay::LISTEN_BACKLOG)?;
         Ok(TcpListener::from_std(s.into())?)
     }
 }

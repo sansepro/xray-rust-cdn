@@ -32,12 +32,14 @@ impl Api {
             && !email.is_empty()
             && (suffix.is_empty() || suffix.starts_with("traffic>>>"))
         {
-            if let Some(m) = self.0.meters.read().unwrap().get(email) {
+            let meters = self.0.meters.read().unwrap();
+            if let Some(m) = meters.get(email) {
                 collect(format!("user>>>{email}"), m);
                 if reset && Arc::strong_count(m) == 1 {
                     retired.push(email.to_owned());
                 }
             }
+            drop(meters);
             self.0.reclaim(retired);
             return out;
         }
@@ -48,12 +50,14 @@ impl Api {
         if exact {
             return out;
         }
-        for (k, m) in self.0.meters.read().unwrap().iter() {
+        let meters = self.0.meters.read().unwrap();
+        for (k, m) in meters.iter() {
             collect(format!("user>>>{k}"), m);
             if reset && Arc::strong_count(m) == 1 {
                 retired.push(k.clone());
             }
         }
+        drop(meters);
         self.0.reclaim(retired);
         out
     }
@@ -89,7 +93,7 @@ impl stats_service_server::StatsService for Api {
                         .ok()
                 })
                 .unwrap_or_default()
-                * 1024
+                * crate::consts::KIB as u64
         };
         Ok(Response::new(SysStatsResponse {
             alloc: kib("VmRSS:"),
@@ -151,7 +155,8 @@ impl stats_service_server::StatsService for Api {
         let r = r.into_inner();
         let mut users = vec![];
         let mut retired = Vec::new();
-        for (email, m) in self.0.meters.read().unwrap().iter() {
+        let meters = self.0.meters.read().unwrap();
+        for (email, m) in meters.iter() {
             let ips: Vec<_> = m
                 .online
                 .lock()
@@ -178,6 +183,7 @@ impl stats_service_server::StatsService for Api {
                 traffic,
             });
         }
+        drop(meters);
         self.0.reclaim(retired);
         Ok(Response::new(GetUsersStatsResponse { users }))
     }
