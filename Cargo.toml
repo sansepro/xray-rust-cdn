@@ -2,7 +2,7 @@
 name = "xray-rust-cdn"
 version = "1.1.0"
 license = "MPL-2.0"
-edition = "2026"
+edition = "2024"
 description = "VLESS server for XHTTP packet-up over GET"
 repository = "https://github.com/sansepro/xray-rust-cdn"
 readme = "README.md"
