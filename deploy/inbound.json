@@ -1,0 +1,33 @@
+{
+  "tag": "CDN1",
+  "listen": "0.0.0.0",
+  "port": 8443,
+  "protocol": "vless",
+  "settings": {
+    "decryption": "none",
+    "clients": []
+  },
+  "streamSettings": {
+    "network": "xhttp",
+    "security": "none",
+    "xhttpSettings": {
+      "mode": "packet-up",
+      "path": "/xhttp",
+      "extra": {
+        "seqKey": "p",
+        "seqPlacement": "query",
+        "sessionIDKey": "v",
+        "uplinkDataKey": "rand",
+        "uplinkChunkSize": 4096,
+        "uplinkHTTPMethod": "GET",
+        "scMaxBufferedPosts": 128,
+        "scMaxEachPostBytes": "32768",
+        "sessionIDPlacement": "query",
+        "uplinkDataPlacement": "header",
+        "serverMaxHeaderBytes": 65536,
+        "noSSEHeader": true,
+        "noGRPCHeader": true
+      }
+    }
+  }
+}

@@ -1,0 +1,73 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "listen": "127.0.0.1",
+      "port": 10808,
+      "protocol": "socks",
+      "settings": {
+        "auth": "noauth",
+        "udp": true
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "cdn.example.com",
+            "port": 443,
+            "users": [
+              {
+                "id": "00000000-0000-4000-8000-000000000001",
+                "encryption": "none",
+                "flow": ""
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "tls",
+        "xhttpSettings": {
+          "mode": "packet-up",
+          "path": "/xhttp",
+          "extra": {
+            "seqKey": "p",
+            "seqPlacement": "query",
+            "sessionIDKey": "v",
+            "uplinkDataKey": "rand",
+            "uplinkChunkSize": 4096,
+            "uplinkHTTPMethod": "GET",
+            "scMaxBufferedPosts": 128,
+            "scMaxEachPostBytes": "32768",
+            "sessionIDPlacement": "query",
+            "uplinkDataPlacement": "header",
+            "serverMaxHeaderBytes": 65536,
+            "noSSEHeader": true,
+            "noGRPCHeader": true,
+            "scMinPostsIntervalMs": "0-1",
+            "xmux": {
+              "maxConcurrency": 0,
+              "maxConnections": 8
+            }
+          },
+          "host": "cdn.example.com"
+        },
+        "tlsSettings": {
+          "serverName": "cdn.example.com",
+          "alpn": [
+            "h2"
+          ],
+          "fingerprint": "firefox"
+        }
+      },
+      "tag": "proxy"
+    }
+  ]
+}

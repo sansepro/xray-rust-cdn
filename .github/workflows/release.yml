@@ -1,0 +1,102 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - '[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event.created && !github.event.deleted && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Identify the checked-out commit
+        id: source
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Install Linux build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake musl-tools file
+          rustup toolchain install 1.100.1 --profile minimal --component clippy,rustfmt --target x86_64-unknown-linux-musl
+          rustup default 1.100.1
+      - name: Check formatting, lint and run Rust tests
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+      - name: Build and verify static binary
+        run: bash scripts/build.sh "$GITHUB_REF_NAME"
+      - name: Exercise release binary on loopback
+        run: python3 -m unittest discover -s tests -v
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: xray-linux-amd64
+          path: |
+            dist/xray
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 2
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: xray-linux-amd64
+          path: dist
+      - name: Check integrity
+        working-directory: dist
+        run: |
+          sha256sum --check SHA256SUMS
+          test "$(sha256sum xray)" = "$(cat SHA256SUMS)"
+      - name: Publish release for the existing tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EXPECTED_COMMIT: ${{ needs.build.outputs.commit }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          commit=$(gh api --method GET "repos/$GH_REPO/commits" -f sha="refs/tags/$tag" -F per_page=1 --jq '.[0].sha')
+          test "$commit" = "$EXPECTED_COMMIT"
+          cat > notes.md <<EOF
+          ## Xray Rust CDN $tag
+
+          Сервер VLESS · XHTTP packet-up · GET через заголовки или cookie.
+
+          | Файл | Назначение |
+          | --- | --- |
+          | **xray** | Статический бинарник для Linux x86-64 (musl) |
+          | **SHA256SUMS** | Контрольная сумма SHA-256 |
+
+          Скачайте оба файла в один каталог и проверьте сборку.
+
+          ~~~bash
+          sha256sum -c SHA256SUMS
+          chmod +x xray
+          ./xray version
+          ~~~
+
+          [Установка в Remnanode]($GITHUB_SERVER_URL/$GH_REPO/blob/$tag/README.md#remnanode) · [Переменные окружения]($GITHUB_SERVER_URL/$GH_REPO/blob/$tag/README.md#environment) · [Проверки]($GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID) · [Лицензии]($GITHUB_SERVER_URL/$GH_REPO/blob/$tag/THIRD_PARTY_NOTICES.txt)
+          EOF
+          gh release create "$tag" dist/xray dist/SHA256SUMS \
+            --verify-tag --title "Xray Rust CDN $tag" --notes-file notes.md --generate-notes

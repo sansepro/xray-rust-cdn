@@ -1,0 +1,52 @@
+[package]
+name = "xray-rust-cdn"
+version = "1.0.0"
+license = "MPL-2.0"
+edition = "2024"
+description = "VLESS server for XHTTP packet-up over GET"
+repository = "https://github.com/sansepro/xray-rust-cdn"
+readme = "README.md"
+
+[[bin]]
+name = "xray"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"
+strip = true
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[dependencies]
+smallvec = { version = "1", features = ["const_generics"] }
+webpki-roots = "1"
+hickory-resolver = { version = "0.25", default-features = false, features = ["tokio"] }
+socket2 = { version = "0.6", features = ["all"] }
+libc = "0.2"
+ipnet = "2"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl"] }
+tower = { version = "0.5", features = ["util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
+tokio-util = { version = "0.7", features = ["io"] }
+anyhow = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "fs", "time", "sync", "signal"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+uuid = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tonic = "0.14"
+prost = "0.14"
+tonic-prost = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
+aws-lc-rs = "1"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+base64 = "0.22"
+bytes = "1"
+hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }
+http-body-util = "0.1"
+
+[build-dependencies]
+tonic-prost-build = "0.14"
+protoc-bin-vendored = "3"

@@ -1,0 +1,38 @@
+services:
+  remnanode:
+    image: ${REMNANODE_IMAGE:-remnawave/node:latest}
+    restart: unless-stopped
+    environment:
+      NODE_PORT: "${REMNANODE_PORT:?Set REMNANODE_PORT}"
+      SECRET_KEY: "${REMNANODE_KEY:?Set REMNANODE_KEY}"
+      SPEED_USER: "${SPEED_USER:-0}"
+      SPEED_CHANNEL: "${SPEED_CHANNEL:-0}"
+    ports:
+      - "${REMNANODE_PORT}:${REMNANODE_PORT}"
+    ulimits:
+      nofile:
+        soft: 1048576
+        hard: 1048576
+    volumes:
+      - type: bind
+        source: ./xray/xray
+        target: /usr/local/bin/xray
+        read_only: true
+        bind:
+          create_host_path: false
+      - ./logs/remnanode:/var/log/remnanode
+
+  nginx:
+    image: nginx:alpine
+    restart: unless-stopped
+    depends_on:
+      - remnanode
+    ports:
+      - "443:443"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./ssl:/etc/nginx/ssl:ro
+    ulimits:
+      nofile:
+        soft: 1048576
+        hard: 1048576
